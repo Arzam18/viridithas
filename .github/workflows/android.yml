@@ -1,4 +1,4 @@
-name: Build Viridithas for Android
+name: Build Viridithas for Android (NEON + DotProd)
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ env:
 
 jobs:
   build:
-    name: viridithas-android-arm64
+    name: viridithas-android-arm64-neon-dotprod
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +37,6 @@ jobs:
 
           if len(version) != 8:
               raise SystemExit("uci_date must be exactly 8 digits, e.g. 20260918")
-
           version_line = 'pub static VERSION: &str = env!("CARGO_PKG_VERSION");'
           version_replacement = f'pub static VERSION: &str = "{version}";'
 
@@ -47,7 +46,6 @@ jobs:
                   continue
 
               text = path.read_text(encoding="utf-8")
-
               if version_line in text:
                   text = text.replace(version_line, version_replacement, 1)
                   path.write_text(text, encoding="utf-8")
@@ -57,7 +55,6 @@ jobs:
 
           if not version_found:
               raise SystemExit("Could not find Viridithas VERSION definition")
-
           old_function = '''fn version() -> impl Display {
               let ext = if cfg!(feature = "final-release") {
                   String::new()
@@ -70,14 +67,12 @@ jobs:
           new_function = '''fn version() -> impl Display {
               VERSION
           }'''
-
           function_found = False
           for path in Path(".").rglob("*.rs"):
               if any(part in {".git", "target"} for part in path.parts):
                   continue
 
               text = path.read_text(encoding="utf-8")
-
               if old_function in text:
                   text = text.replace(old_function, new_function, 1)
                   path.write_text(text, encoding="utf-8")
@@ -116,21 +111,77 @@ jobs:
           unzstd -f viridithas.nnue.zst -o viridithas.nnue
           ls -la viridithas*
 
-      - name: Build for Android ARM64 (NEON SIMD)
+      # Keep the portable AArch64 NEON build for devices without FEAT_DotProd.
+      # Its own target directory prevents Cargo from reusing objects built with
+      # the additional DotProd target feature.
+      - name: Build for Android ARM64 (NEON baseline)
         shell: bash
         env:
-          RUSTFLAGS: "-C target-feature=+neon"
+          CARGO_TARGET_DIR: target/arm64-neon
         run: |
+          cat << EOF > .cargo/config.toml
+          [target.aarch64-linux-android]
+          linker = "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          ar = "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          rustflags = ["-C", "target-feature=+neon"]
+          EOF
           cargo build --release --target aarch64-linux-android
 
-      - name: Stage Artifact
+      # Viridithas already has a feature-gated SDOT implementation in
+      # src/nnue/simd.rs. Enabling this target feature selects that code path.
+      - name: Build for Android ARM64 (NEON + DotProd)
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/arm64-dotprod
+        run: |
+          cat << EOF > .cargo/config.toml
+          [target.aarch64-linux-android]
+          linker = "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          ar = "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          rustflags = ["-C", "target-feature=+neon,+dotprod"]
+          EOF
+          cargo build --release --target aarch64-linux-android
+
+      - name: Stage and verify Android binaries
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/bin
-          cp target/aarch64-linux-android/release/viridithas dist/bin/viridithas-android-arm64
 
-      - name: Upload Artifact
+          cp target/arm64-neon/aarch64-linux-android/release/viridithas \
+            dist/bin/viridithas-android-arm64
+          cp target/arm64-dotprod/aarch64-linux-android/release/viridithas \
+            dist/bin/viridithas-android-arm64-dotprod
+
+          OBJDUMP="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          if [[ ! -x "$OBJDUMP" ]]; then
+            echo "ERROR: NDK llvm-objdump not found: $OBJDUMP" >&2
+            exit 1
+          fi
+
+          "$OBJDUMP" -d dist/bin/viridithas-android-arm64-dotprod > dist/dotprod-disassembly.txt
+          if ! grep -Eiq '[[:space:]]sdot[[:space:]]' dist/dotprod-disassembly.txt; then
+            echo "ERROR: DotProd binary does not contain an SDOT instruction." >&2
+            exit 1
+          fi
+          rm dist/dotprod-disassembly.txt
+          echo "PASS: DotProd binary contains SDOT instructions."
+
+          {
+            echo "### Android ARM64 artifacts"
+            echo "- \\`viridithas-android-arm64\\`: portable AArch64 NEON build."
+            echo "- \\`viridithas-android-arm64-dotprod\\`: NEON + ARM FEAT_DotProd build; use only on CPUs that support DotProd."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Preserve the existing artifact name for current DroidFish installs.
+      - name: Upload Android ARM64 NEON Artifact
         uses: actions/upload-artifact@v4
         with:
           name: viridithas-android-arm64
           path: dist/bin/viridithas-android-arm64
+
+      - name: Upload Android ARM64 DotProd Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: viridithas-android-arm64-dotprod
+          path: dist/bin/viridithas-android-arm64-dotprod
